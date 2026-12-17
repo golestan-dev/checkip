@@ -6,6 +6,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -39,16 +40,37 @@ func TestVersion(t *testing.T) {
 	}
 }
 
-// TestNoAddressYet pins the temporary behaviour of a bare `checkip`: it
-// explains itself on stderr and exits 2. Delete it once local and public
-// address detection land.
-func TestNoAddressYet(t *testing.T) {
+// TestOwnAddress runs a bare `checkip` through run() with a fake dialer.
+func TestOwnAddress(t *testing.T) {
 	useEnv(t, nil)
-	code, out, errs := runCapture("--no-public-ip-lookup")
-	if code != 2 || out != "" || !strings.HasPrefix(errs, "checkip: ") {
+	old := dial
+	t.Cleanup(func() { dial = old })
+	dial = func(network, _ string) (net.Conn, error) {
+		if network != "udp4" {
+			return nil, errors.New("network is unreachable")
+		}
+		return localConn{addr: &net.UDPAddr{IP: net.ParseIP("10.9.8.7"), Port: 4000}}, nil
+	}
+
+	fx, err := filepath.Abs(filepath.Join("internal", "geodb", "testdata"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs := runCapture("--no-public-ip-lookup", "--short", "{ip} {source} {scope}",
+		"--db", "asn=file://"+filepath.Join(fx, "asn.mmdb"), "--db", "country=file://"+filepath.Join(fx, "country.mmdb"))
+	if code != 0 || out != "10.9.8.7 local private\n" {
 		t.Errorf("code=%d stdout=%q stderr=%q", code, out, errs)
 	}
 }
+
+// localConn is a connection that only reports a local address.
+type localConn struct {
+	net.Conn
+	addr net.Addr
+}
+
+func (c localConn) LocalAddr() net.Addr { return c.addr }
+func (c localConn) Close() error        { return nil }
 
 // TestUpdateNotImplementedYet pins the placeholder for `checkip update`.
 // Delete it when update lands.

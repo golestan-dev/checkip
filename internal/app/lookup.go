@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"time"
 
 	"github.com/golestan-dev/checkip/internal/cli"
@@ -15,6 +16,7 @@ import (
 	"github.com/golestan-dev/checkip/internal/geodb"
 	"github.com/golestan-dev/checkip/internal/render"
 	"github.com/golestan-dev/checkip/pkg/ipscope"
+	"github.com/golestan-dev/checkip/pkg/localip"
 	"github.com/golestan-dev/checkip/pkg/target"
 )
 
@@ -31,13 +33,15 @@ type Env struct {
 	Stdout, Stderr io.Writer
 	Locator        config.Locator
 	Resolver       target.Resolver // resolves hostnames; net.DefaultResolver in production
+	Dial           localip.Dialer  // finds the local address; net.Dial in production
 	IsTTY          bool            // stdout is a terminal (for color = "auto")
 	NoColor        bool            // the NO_COLOR environment variable is set
 	Now            func() time.Time
 }
 
-// Lookup runs `checkip [flags] ADDRESS...`: it expands the arguments into
-// addresses, looks each one up, and prints the result.
+// Lookup runs `checkip [flags] [ADDRESS...]`: it expands the arguments into
+// addresses, looks each one up, and prints the result. With no arguments the
+// addresses are this machine's own, tagged "local".
 //
 // Output goes to stdout. Problems with individual arguments (an unresolvable
 // hostname, say) are reported on stderr and the remaining addresses are still
@@ -52,11 +56,6 @@ func Lookup(ctx context.Context, inv *cli.Invocation, env Env) int {
 	if err != nil {
 		return fail(env, err)
 	}
-	if len(inv.Args) == 0 {
-		// Local and public address detection arrive in a later step.
-		return fail(env, fmt.Errorf("no address given (looking up this machine's own address is not implemented yet)"))
-	}
-
 	dataDir := env.Locator.DataDir(inv.DataDir)
 	dbs, err := geodb.Open(cfg.Databases, dataDir)
 	if err != nil {
@@ -65,8 +64,14 @@ func Lookup(ctx context.Context, inv *cli.Invocation, env Env) int {
 	defer dbs.Close()
 	warnStale(env, cfg, dbs, dataDir)
 
-	exp := target.Expander{Resolver: env.Resolver, Family: inv.Family, Timeout: cfg.Timeout.Std()}
-	targets, argErrs := exp.Expand(ctx, inv.Args, env.Stdin)
+	var targets []target.Target
+	var argErrs []error
+	if len(inv.Args) == 0 {
+		targets, argErrs = ownTargets(env, inv.Family)
+	} else {
+		exp := target.Expander{Resolver: env.Resolver, Family: inv.Family, Timeout: cfg.Timeout.Std()}
+		targets, argErrs = exp.Expand(ctx, inv.Args, env.Stdin)
+	}
 	code := ExitOK
 	for _, e := range argErrs {
 		fmt.Fprintf(env.Stderr, "checkip: %v\n", e)
@@ -92,6 +97,42 @@ func Lookup(ctx context.Context, inv *cli.Invocation, env Env) int {
 	}
 	return code
 }
+
+// ownTargets returns this machine's local addresses, IPv4 first, restricted to
+// family. A family with no route (typically IPv6) is skipped silently as long
+// as another one answered; if none did, the errors are returned.
+func ownTargets(env Env, family target.Family) ([]target.Target, []error) {
+	dial := env.Dial
+	if dial == nil {
+		dial = net.Dial
+	}
+	var out []target.Target
+	var errs []error
+	for _, n := range []struct {
+		network string
+		want    bool
+	}{
+		{"udp4", family != target.V6},
+		{"udp6", family != target.V4},
+	} {
+		if !n.want {
+			continue
+		}
+		addr, err := localip.Find(dial, n.network)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("local v%s address: %w", n.network[3:], err))
+			continue
+		}
+		out = append(out, target.Target{IP: addr, Source: sourceLocal})
+	}
+	if len(out) > 0 {
+		return out, nil
+	}
+	return nil, errs
+}
+
+// sourceLocal is the origin tag shown next to this machine's own addresses.
+const sourceLocal = "local"
 
 // lookupOne builds the record for one target. An address that is not globally
 // routable is not looked up (the databases cannot know it): it carries its

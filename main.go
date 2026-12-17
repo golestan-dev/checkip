@@ -13,6 +13,7 @@ import (
 	"github.com/golestan-dev/checkip/internal/app"
 	"github.com/golestan-dev/checkip/internal/cli"
 	"github.com/golestan-dev/checkip/internal/config"
+	"github.com/golestan-dev/checkip/pkg/localip"
 	"github.com/golestan-dev/checkip/pkg/target"
 )
 
@@ -24,11 +25,13 @@ var version = "dev"
 var locator = config.DefaultLocator()
 
 // Process-wide inputs that tests replace: standard input, the DNS resolver
-// used for hostnames, and the clock used for the stale-database warning.
+// used for hostnames, the clock used for the stale-database warning, and the
+// dialer that finds this machine's own address.
 var (
 	stdin    io.Reader        = os.Stdin
 	resolver target.Resolver  = net.DefaultResolver
 	now      func() time.Time = time.Now
+	dial     localip.Dialer   = net.Dial
 )
 
 // main runs the program and exits with its status code.
@@ -63,6 +66,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			Stderr:   stderr,
 			Locator:  locator,
 			Resolver: resolver,
+			Dial:     dial,
 			IsTTY:    isTerminal(stdout),
 			NoColor:  os.Getenv("NO_COLOR") != "",
 			Now:      now,

@@ -6,6 +6,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"os"
@@ -189,11 +190,87 @@ func TestStdin(t *testing.T) {
 	check(t, got, ExitOK, "1.1.1.1 AU\n8.8.8.8 US\n9.9.9.9 CH\n", "")
 }
 
-// TestNoArguments checks the temporary behaviour for a bare `checkip`.
-func TestNoArguments(t *testing.T) {
-	got := run(t, "", nil)
-	if got.code != ExitError || got.stdout != "" || !strings.HasPrefix(got.stderr, "checkip: no address given") {
+// localConn is a connection that only reports a local address.
+type localConn struct {
+	net.Conn
+	addr net.Addr
+}
+
+func (c localConn) LocalAddr() net.Addr { return c.addr }
+func (c localConn) Close() error        { return nil }
+
+// fakeDial reports a local address per network ("udp4", "udp6"); a network
+// that is not in the map has no route.
+func fakeDial(addrs map[string]string) func(string, string) (net.Conn, error) {
+	return func(network, _ string) (net.Conn, error) {
+		ip, ok := addrs[network]
+		if !ok {
+			return nil, &net.OpError{Op: "dial", Net: network, Err: errors.New("network is unreachable")}
+		}
+		return localConn{addr: &net.UDPAddr{IP: net.ParseIP(ip), Port: 50000}}, nil
+	}
+}
+
+// withDial sets the local-address dialer for one run.
+func withDial(addrs map[string]string) func(*Env) {
+	return func(e *Env) { e.Dial = fakeDial(addrs) }
+}
+
+// TestOwnAddresses checks the no-argument mode: both families, each tagged
+// "local", private ones shown with their scope and not looked up.
+func TestOwnAddresses(t *testing.T) {
+	dial := withDial(map[string]string{"udp4": "192.168.1.23", "udp6": "fd00::5"})
+	check(t, run(t, "", dial), ExitOK,
+		"ip     192.168.1.23 (local)\n"+
+			"scope  private\n\n"+
+			"ip     fd00::5 (local)\n"+
+			"scope  private (ULA)\n", "")
+
+	check(t, run(t, "", dial, "-4", "--short", "{ip} {source}"), ExitOK, "192.168.1.23 local\n", "")
+	check(t, run(t, "", dial, "-6", "--short", "{ip} {source}"), ExitOK, "fd00::5 local\n", "")
+}
+
+// TestOwnAddressWithoutIPv6 checks that a missing IPv6 route is not an error
+// when IPv4 works, but is one when IPv6 was asked for.
+func TestOwnAddressWithoutIPv6(t *testing.T) {
+	dial := withDial(map[string]string{"udp4": "10.1.1.1"})
+	check(t, run(t, "", dial, "--short", "{ip}"), ExitOK, "10.1.1.1\n", "")
+
+	got := run(t, "", dial, "-6")
+	if got.code != ExitError || got.stdout != "" || !strings.Contains(got.stderr, "local v6 address") ||
+		!strings.Contains(got.stderr, "unreachable") {
+		t.Errorf("-6 without IPv6: %+v", got)
+	}
+}
+
+// TestOwnAddressNoRoute checks that having no route at all is an error that
+// names both families.
+func TestOwnAddressNoRoute(t *testing.T) {
+	got := run(t, "", withDial(nil))
+	if got.code != ExitError || got.stdout != "" ||
+		!strings.Contains(got.stderr, "local v4 address") || !strings.Contains(got.stderr, "local v6 address") {
 		t.Errorf("got %+v", got)
+	}
+}
+
+// TestGlobalOwnAddressIsLookedUp checks that a local address that happens to
+// be public (a server with a public IP on its interface) gets database fields.
+func TestGlobalOwnAddressIsLookedUp(t *testing.T) {
+	got := run(t, "", withDial(map[string]string{"udp4": "8.8.8.8"}), "-4")
+	check(t, got, ExitOK,
+		"ip            8.8.8.8 (local)\n"+
+			"asn           15169\n"+
+			"organization  Google LLC\n"+
+			"country       US\n", "")
+}
+
+// TestOwnAddressDefaultDialer checks that a nil Dial falls back to the real
+// one instead of crashing. The result depends on the machine, so only the
+// absence of a panic and a sane exit code are checked.
+func TestOwnAddressDefaultDialer(t *testing.T) {
+	got := run(t, "", func(e *Env) { e.Dial = nil })
+	if got.code != ExitOK && got.code != ExitNoRecord && got.code != ExitError {
+		t.Errorf("code = %d", got.code)
 	}
 }
 
