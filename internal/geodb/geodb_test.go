@@ -371,3 +371,42 @@ func TestCorruptData(t *testing.T) {
 		t.Error("no lookup reported the corrupt data")
 	}
 }
+
+// TestValidate checks the fixtures pass, and that damaged and foreign files
+// are rejected.
+func TestValidate(t *testing.T) {
+	built, err := Validate(filepath.Join("testdata", "asn.mmdb"))
+	if err != nil || !built.Equal(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Errorf("Validate(asn) = %v, %v", built, err)
+	}
+
+	dir := t.TempDir()
+	junk := filepath.Join(dir, "junk.mmdb")
+	os.WriteFile(junk, []byte("<html>404</html>"), 0o644)
+	if _, err := Validate(junk); err == nil {
+		t.Error("an HTML page passed validation")
+	}
+	if _, err := Validate(filepath.Join(dir, "missing.mmdb")); err == nil {
+		t.Error("a missing file passed validation")
+	}
+
+	// Damage inside the data section (see TestCorruptData) must be caught even
+	// though the file opens.
+	data, _ := os.ReadFile(filepath.Join("testdata", "asn.mmdb"))
+	end := bytes.LastIndex(data, []byte("\xab\xcd\xefMaxMind.com"))
+	for i := end - 150; i < end; i++ {
+		data[i] = 0x20
+	}
+	bad := filepath.Join(dir, "bad.mmdb")
+	os.WriteFile(bad, data, 0o644)
+	if _, err := Validate(bad); err == nil {
+		t.Error("a database with a damaged data section passed validation")
+	}
+
+	// A truncated file is also refused.
+	short := filepath.Join(dir, "short.mmdb")
+	os.WriteFile(short, data[:len(data)/2], 0o644)
+	if _, err := Validate(short); err == nil {
+		t.Error("a truncated database passed validation")
+	}
+}

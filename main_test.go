@@ -72,15 +72,6 @@ type localConn struct {
 func (c localConn) LocalAddr() net.Addr { return c.addr }
 func (c localConn) Close() error        { return nil }
 
-// TestUpdateNotImplementedYet pins the placeholder for `checkip update`.
-// Delete it when update lands.
-func TestUpdateNotImplementedYet(t *testing.T) {
-	code, _, errs := runCapture("update")
-	if code != 2 || !strings.Contains(errs, "not implemented") {
-		t.Errorf("code=%d stderr=%q", code, errs)
-	}
-}
-
 // TestHelp checks that -h and --help print the usage on stdout and exit 0.
 func TestHelp(t *testing.T) {
 	for _, flag := range []string{"-h", "--help"} {
@@ -134,5 +125,15 @@ func TestLookupEndToEnd(t *testing.T) {
 	want := "1.1.1.1 dns.example 13335 AU\n10.1.2.3 - - -\n9.9.9.9 - 19281 CH\n"
 	if code != 0 || out != want || errs != "" {
 		t.Errorf("code=%d\nstdout=%q\nwant   %q\nstderr=%q", code, out, want, errs)
+	}
+}
+
+// TestUpdateRouting checks that `update` reaches the update command: with a
+// bad database name it fails the way Update does, not as a lookup.
+func TestUpdateRouting(t *testing.T) {
+	useEnv(t, nil)
+	code, out, errs := runCapture("update", "nosuchdb")
+	if code != 2 || out != "" || !strings.Contains(errs, `unknown database "nosuchdb"`) {
+		t.Errorf("code=%d stdout=%q stderr=%q", code, out, errs)
 	}
 }

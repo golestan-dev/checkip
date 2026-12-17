@@ -202,3 +202,38 @@ func (s *Set) Stale(maxAge time.Duration, now time.Time) []Age {
 	}
 	return out
 }
+
+// validateRecords is how many records Validate decodes. Reading all of a
+// large database would take seconds; this is enough to catch a file that opens
+// but is not really a database, or whose data section is damaged at the start.
+const validateRecords = 1000
+
+// Validate checks that the file at path is a well-formed MMDB database and
+// returns when it was built. Opening it checks the metadata and the size of
+// the search tree, so a truncated or non-MMDB file fails there; on top of that
+// the first records are decoded. (The reader's own Verify is not used: it
+// insists on metadata such as a description that real-world databases omit.)
+// `checkip update` runs Validate on a download before it replaces the
+// working copy.
+func Validate(path string) (built time.Time, err error) {
+	r, err := maxminddb.Open(path)
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer r.Close()
+
+	n := 0
+	for res := range r.Networks() {
+		var rec any
+		if err := res.Err(); err != nil {
+			return time.Time{}, err
+		}
+		if err := res.Decode(&rec); err != nil {
+			return time.Time{}, err
+		}
+		if n++; n >= validateRecords {
+			break
+		}
+	}
+	return r.Metadata.BuildTime(), nil
+}

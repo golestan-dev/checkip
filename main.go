@@ -58,11 +58,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	case inv.Command == cli.CmdConfig:
 		return runConfig(inv, stdout, stderr)
-	case inv.Command == cli.CmdLookup:
-		// Ctrl-C cancels pending DNS lookups instead of waiting for them.
+	default: // cli.CmdLookup or cli.CmdUpdate
+		// Ctrl-C cancels pending lookups and downloads instead of waiting.
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer stop()
-		return app.Lookup(ctx, inv, app.Env{
+		env := app.Env{
 			Stdin:     stdin,
 			Stdout:    stdout,
 			Stderr:    stderr,
@@ -74,11 +74,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 			IsTTY:     isTerminal(stdout),
 			NoColor:   os.Getenv("NO_COLOR") != "",
 			Now:       now,
-		})
+		}
+		if inv.Command == cli.CmdUpdate {
+			return app.Update(ctx, inv, env)
+		}
+		return app.Lookup(ctx, inv, env)
 	}
-
-	fmt.Fprintln(stderr, "checkip: not implemented yet (try --version)")
-	return 2
 }
 
 // configUsage is printed for a bad `checkip config` command line.
