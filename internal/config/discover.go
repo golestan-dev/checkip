@@ -51,6 +51,22 @@ func (l Locator) UserPath() string {
 	return ""
 }
 
+// DataDir returns the directory for downloaded databases: override (the
+// --data-dir flag) if set, else $XDG_DATA_HOME/checkip, else
+// $HOME/.local/share/checkip. It returns "" when none of them is usable.
+func (l Locator) DataDir(override string) string {
+	if override != "" {
+		return override
+	}
+	if dir := l.Getenv("XDG_DATA_HOME"); filepath.IsAbs(dir) {
+		return filepath.Join(dir, "checkip")
+	}
+	if home := l.Getenv("HOME"); filepath.IsAbs(home) {
+		return filepath.Join(home, ".local", "share", "checkip")
+	}
+	return ""
+}
+
 // Find returns the config file to use, or "" when there is none and the
 // built-in defaults apply. explicit is the -c flag value, or "".
 func (l Locator) Find(explicit string) (string, error) {

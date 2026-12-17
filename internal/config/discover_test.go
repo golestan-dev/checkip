@@ -232,3 +232,26 @@ func TestDefaultLocator(t *testing.T) {
 		t.Errorf("System = %q, want %q", l.System, SystemPath)
 	}
 }
+
+// TestDataDir checks the override and the XDG data directory rules.
+func TestDataDir(t *testing.T) {
+	cases := []struct {
+		name     string
+		override string
+		env      map[string]string
+		want     string
+	}{
+		{"override wins", "/data", map[string]string{"XDG_DATA_HOME": "/x", "HOME": "/h"}, "/data"},
+		{"xdg", "", map[string]string{"XDG_DATA_HOME": "/x", "HOME": "/h"}, "/x/checkip"},
+		{"home", "", map[string]string{"HOME": "/h"}, "/h/.local/share/checkip"},
+		{"relative xdg ignored", "", map[string]string{"XDG_DATA_HOME": "x", "HOME": "/h"}, "/h/.local/share/checkip"},
+		{"relative home", "", map[string]string{"HOME": "h"}, ""},
+		{"nothing", "", nil, ""},
+	}
+	for _, tc := range cases {
+		l := Locator{Getenv: env(tc.env)}
+		if got := l.DataDir(tc.override); got != tc.want {
+			t.Errorf("%s: DataDir(%q) = %q, want %q", tc.name, tc.override, got, tc.want)
+		}
+	}
+}
