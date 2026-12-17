@@ -1,3 +1,6 @@
+// template_test.go tests template parsing: accepted syntax, the placeholder
+// names reported, the text produced and the errors for malformed input.
+
 package render
 
 import (
@@ -7,6 +10,8 @@ import (
 	"testing"
 )
 
+// TestParseTemplateOK checks the placeholder names a template reports and
+// the text it renders, including escaped braces.
 func TestParseTemplateOK(t *testing.T) {
 	r := Record{IP: ip("1.1.1.1"), Fields: []Field{{"asn", uint64(13335)}}}
 	tests := []struct {
@@ -41,6 +46,8 @@ func TestParseTemplateOK(t *testing.T) {
 	}
 }
 
+// TestParseTemplateErrors checks that malformed templates are rejected with
+// a "template: " error.
 func TestParseTemplateErrors(t *testing.T) {
 	for _, s := range []string{
 		"{",

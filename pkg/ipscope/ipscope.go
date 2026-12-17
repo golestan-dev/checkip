@@ -7,6 +7,8 @@ package ipscope
 
 import "net/netip"
 
+// entry is one row of the table: a prefix and the label reported for
+// addresses inside it.
 type entry struct {
 	prefix netip.Prefix
 	label  string

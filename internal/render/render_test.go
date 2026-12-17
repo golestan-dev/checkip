@@ -1,3 +1,6 @@
+// render_test.go tests Write in all three formats, plus the helpers around it
+// (ParseFormat, ResolveColor and the name rules).
+
 package render
 
 import (
@@ -10,16 +13,22 @@ import (
 	"testing"
 )
 
+// ip parses a literal address for use in test records.
 func ip(s string) netip.Addr { return netip.MustParseAddr(s) }
 
+// ansiRE matches ANSI styling sequences, so colored output can be compared
+// with plain output.
 var ansiRE = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 
+// comcast is a realistic organization name, with a comma and spaces in it.
 const comcast = "Comcast Cable Communications, LLC"
 
+// asnFields builds the three database fields used throughout these tests.
 func asnFields(asn, org, cc any) []Field {
 	return []Field{{"asn", asn}, {"organization", org}, {"country", cc}}
 }
 
+// write renders recs and fails the test if rendering fails.
 func write(t *testing.T, recs []Record, o Options) string {
 	t.Helper()
 	var b bytes.Buffer
@@ -40,6 +49,8 @@ func dualStack() []Record {
 	}
 }
 
+// TestPrettyDualStack checks the dual-stack layout in full: local and public
+// stanzas for each family, one shared key width, blank lines between stanzas.
 func TestPrettyDualStack(t *testing.T) {
 	row := func(k, v string) string { return k + strings.Repeat(" ", 14-len(k)) + v + "\n" }
 	v6 := row("asn", "7922") + row("organization", comcast) + row("country", "US")
@@ -58,6 +69,8 @@ func TestPrettyDualStack(t *testing.T) {
 	}
 }
 
+// TestPrettyExactText pins the exact bytes for a tiny record, so alignment
+// regressions are easy to read.
 func TestPrettyExactText(t *testing.T) {
 	// A literal IP has no tag; width is set by the longest key present.
 	got := write(t, []Record{{IP: ip("192.168.1.1"), Scope: "private"}}, Options{Format: Pretty})
@@ -66,6 +79,8 @@ func TestPrettyExactText(t *testing.T) {
 	}
 }
 
+// TestPrettyMissingValues checks that looked-up fields with no data show the
+// missing marker, and that the marker is configurable.
 func TestPrettyMissingValues(t *testing.T) {
 	recs := []Record{{
 		IP:     ip("45.200.0.1"),
@@ -88,6 +103,8 @@ func TestPrettyMissingValues(t *testing.T) {
 	}
 }
 
+// TestPrettyColor checks that color only adds styling: stripping it gives
+// back the plain output exactly.
 func TestPrettyColor(t *testing.T) {
 	recs := dualStack()
 	recs = append(recs, Record{IP: ip("45.200.0.1"), Fields: asnFields(nil, nil, nil)})
@@ -151,6 +168,8 @@ func TestPrettyAndShortSanitizeValues(t *testing.T) {
 	}
 }
 
+// TestShort checks template output, including absent values and escaped
+// braces.
 func TestShort(t *testing.T) {
 	recs := []Record{
 		{IP: ip("73.162.10.45"), Source: "public", Fields: asnFields(uint64(7922), comcast, "US")},
@@ -184,6 +203,8 @@ func TestShort(t *testing.T) {
 	}
 }
 
+// TestJSON checks key order, null for missing data, no HTML escaping, and
+// that every line is valid JSON.
 func TestJSON(t *testing.T) {
 	recs := []Record{
 		{IP: ip("192.168.1.23"), Source: "local", Scope: "private"},
@@ -214,6 +235,7 @@ func TestJSON(t *testing.T) {
 	}
 }
 
+// TestEmptyInput checks that no records produce no output in any format.
 func TestEmptyInput(t *testing.T) {
 	tpl, _ := ParseTemplate("{ip}")
 	for _, o := range []Options{
@@ -225,10 +247,15 @@ func TestEmptyInput(t *testing.T) {
 	}
 }
 
+// failWriter is an io.Writer whose Write always fails.
 type failWriter struct{}
 
+// Write always fails.
 func (failWriter) Write([]byte) (int, error) { return 0, errors.New("boom") }
 
+// TestWriteErrors checks the error paths: a missing template, an unknown
+// format, a failing writer, and a value JSON cannot encode (which must leave
+// the output empty).
 func TestWriteErrors(t *testing.T) {
 	recs := []Record{{IP: ip("1.1.1.1")}}
 
@@ -256,6 +283,8 @@ func TestWriteErrors(t *testing.T) {
 	}
 }
 
+// TestFormatValue checks how each Go type found in a database record is
+// shown as text.
 func TestFormatValue(t *testing.T) {
 	tests := []struct {
 		in   any
@@ -284,6 +313,8 @@ func TestFormatValue(t *testing.T) {
 	}
 }
 
+// TestParseFormat checks that every format name round-trips and that
+// anything else is rejected.
 func TestParseFormat(t *testing.T) {
 	for _, s := range []string{"pretty", "json", "short"} {
 		f, err := ParseFormat(s)
@@ -302,6 +333,8 @@ func TestParseFormat(t *testing.T) {
 	}
 }
 
+// TestResolveColor checks the auto, always and never rules, including
+// NO_COLOR.
 func TestResolveColor(t *testing.T) {
 	tests := []struct {
 		mode           string
@@ -326,6 +359,7 @@ func TestResolveColor(t *testing.T) {
 	}
 }
 
+// TestNames checks the field-name rules and the reserved built-in names.
 func TestNames(t *testing.T) {
 	for _, s := range []string{"ip", "asn", "country", "a1", "x_y", "organization"} {
 		if !ValidName(s) {

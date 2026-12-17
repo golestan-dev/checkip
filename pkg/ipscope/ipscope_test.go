@@ -1,3 +1,6 @@
+// ipscope_test.go checks the scope table with addresses just inside and just
+// outside every range.
+
 package ipscope
 
 import (
@@ -5,6 +8,8 @@ import (
 	"testing"
 )
 
+// TestOf checks the label for every special range and for addresses on both
+// sides of each boundary, plus IPv4-mapped IPv6 addresses and zoned ones.
 func TestOf(t *testing.T) {
 	tests := []struct {
 		ip   string
@@ -92,6 +97,7 @@ func TestOf(t *testing.T) {
 	}
 }
 
+// TestOfInvalid checks the zero Addr, which must never be reported as global.
 func TestOfInvalid(t *testing.T) {
 	if got := Of(netip.Addr{}); got != "invalid" {
 		t.Errorf("Of(zero Addr) = %q, want %q", got, "invalid")

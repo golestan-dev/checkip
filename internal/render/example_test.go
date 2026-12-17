@@ -1,3 +1,6 @@
+// example_test.go holds runnable examples. go test checks their output and
+// godoc shows them as usage documentation.
+
 package render_test
 
 import (
@@ -7,6 +10,8 @@ import (
 	"github.com/golestan-dev/checkip/internal/render"
 )
 
+// ExampleWrite shows the pretty format: one stanza per record, with an origin
+// tag after the IP.
 func ExampleWrite() {
 	recs := []render.Record{
 		{
@@ -30,6 +35,7 @@ func ExampleWrite() {
 	// country  US
 }
 
+// ExampleWrite_short shows the one-line format driven by a template.
 func ExampleWrite_short() {
 	tpl, _ := render.ParseTemplate("{ip} {asn} {country}")
 	recs := []render.Record{

@@ -1,3 +1,6 @@
+// template.go parses and evaluates the one-line templates behind the short
+// output format, e.g. "{ip} {asn} {country}".
+
 package render
 
 import (
@@ -15,6 +18,7 @@ type Template struct {
 	parts []part
 }
 
+// part is one piece of a parsed template: literal text, or a placeholder.
 type part struct {
 	lit  string // literal text, when name is empty
 	name string // placeholder name
@@ -27,6 +31,7 @@ func ParseTemplate(s string) (*Template, error) {
 		t   Template
 		lit strings.Builder
 	)
+	// flush stores the literal text collected so far as a part.
 	flush := func() {
 		if lit.Len() > 0 {
 			t.parts = append(t.parts, part{lit: lit.String()})
@@ -34,6 +39,8 @@ func ParseTemplate(s string) (*Template, error) {
 		}
 	}
 
+	// Scan byte by byte. "{{" and "}}" are escaped braces, "{name}" is a
+	// placeholder, and any other brace is a syntax error.
 	for i := 0; i < len(s); {
 		switch c := s[i]; {
 		case c == '{' && i+1 < len(s) && s[i+1] == '{':
@@ -78,6 +85,8 @@ func (t *Template) Names() []string {
 	return names
 }
 
+// write appends the template to b, filled in from r. Missing values are
+// shown as the missing marker.
 func (t *Template) write(b *bytes.Buffer, r Record, missing string) {
 	for _, p := range t.parts {
 		if p.name == "" {

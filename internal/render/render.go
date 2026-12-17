@@ -58,6 +58,7 @@ func ValidName(name string) bool {
 type Format int
 
 const (
+	// The output formats. The zero value is Pretty.
 	Pretty Format = iota // aligned key/value stanzas
 	JSON                 // one JSON object per line
 	Short                // one line per record, driven by a template
@@ -76,6 +77,7 @@ func ParseFormat(s string) (Format, error) {
 	return 0, fmt.Errorf("unknown format %q (want pretty, json or short)", s)
 }
 
+// String returns the format's name, as accepted by ParseFormat.
 func (f Format) String() string {
 	switch f {
 	case Pretty:
@@ -165,13 +167,16 @@ func Write(w io.Writer, recs []Record, o Options) error {
 }
 
 const (
+	// ANSI escape sequences used when Options.Color is set.
 	ansiReset = "\x1b[0m"
 	ansiBold  = "\x1b[1m"
 	ansiDim   = "\x1b[2m"
 )
 
+// writePretty writes one stanza per record, separated by blank lines. The key
+// column is as wide as the longest key in the whole output, so every stanza
+// lines up with every other.
 func writePretty(b *bytes.Buffer, recs []Record, o Options) {
-	// One key width for the whole output keeps every stanza aligned.
 	width := 0
 	for _, r := range recs {
 		width = max(width, len(keyIP))
@@ -182,14 +187,18 @@ func writePretty(b *bytes.Buffer, recs []Record, o Options) {
 			width = max(width, utf8.RuneCountInString(f.Name))
 		}
 	}
+	// Two spaces between the longest key and its value.
 	width += 2
 
+	// style wraps s in an ANSI code when color is on, and leaves it alone
+	// otherwise (an empty string stays empty, with no stray escape codes).
 	style := func(code, s string) string {
 		if !o.Color || s == "" {
 			return s
 		}
 		return code + s + ansiReset
 	}
+	// row writes one "key  value" line, padding the key to the shared width.
 	row := func(key, value string) {
 		b.WriteString(style(ansiDim, key))
 		b.WriteString(strings.Repeat(" ", width-utf8.RuneCountInString(key)))
@@ -219,7 +228,12 @@ func writePretty(b *bytes.Buffer, recs []Record, o Options) {
 	}
 }
 
+// writeJSON writes one JSON object per record, one per line. Keys come out in
+// a fixed order: ip, source, scope, then the database fields in display order.
+// It returns before writing anything if a value cannot be encoded.
 func writeJSON(b *bytes.Buffer, recs []Record) error {
+	// member is a key/value pair. A slice of them keeps the key order, which a
+	// map would lose.
 	type member struct {
 		key string
 		val any
