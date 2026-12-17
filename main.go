@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/golestan-dev/checkip/internal/cli"
 	"github.com/golestan-dev/checkip/internal/config"
 )
 
@@ -24,12 +25,20 @@ func main() {
 // run is the whole program with its I/O passed in, so tests can drive it.
 // It returns the process exit code.
 func run(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 1 && (args[0] == "--version" || args[0] == "-V") {
+	inv, err := cli.Parse(args)
+	if err != nil {
+		fmt.Fprintf(stderr, "checkip: %v\ntry 'checkip --help'\n", err)
+		return 2
+	}
+	switch {
+	case inv.Help:
+		fmt.Fprint(stdout, cli.HelpText())
+		return 0
+	case inv.Version:
 		fmt.Fprintf(stdout, "checkip %s\n", version)
 		return 0
-	}
-	if len(args) > 0 && args[0] == "config" {
-		return runConfig(args[1:], stdout, stderr)
+	case inv.Command == cli.CmdConfig:
+		return runConfig(inv, stdout, stderr)
 	}
 
 	fmt.Fprintln(stderr, "checkip: not implemented yet (try --version)")
@@ -42,34 +51,35 @@ const configUsage = "usage: checkip config path|init|check"
 // runConfig implements `checkip config path|init|check`:
 //
 //	path   print the config file in use, or "(built-in defaults)"
-//	init   write the default config to the per-user location
-//	check  load and validate the config, then report where it came from
-//
-// The config file comes from $CHECKIP_CONFIG or the usual locations; the -c
-// flag is wired in with the rest of the flags later.
-func runConfig(args []string, stdout, stderr io.Writer) int {
-	if len(args) != 1 {
+//	init   write the default config to the per-user location, or to -c PATH
+//	check  load and validate the config with any flags applied, then report
+//	       where it came from
+func runConfig(inv *cli.Invocation, stdout, stderr io.Writer) int {
+	if len(inv.Args) != 1 {
 		fmt.Fprintln(stderr, configUsage)
 		return 2
 	}
 
-	switch args[0] {
+	switch inv.Args[0] {
 	case "path":
-		p, err := locator.Find("")
+		p, err := locator.Find(inv.ConfigPath)
 		if err != nil {
 			return fail(stderr, err)
 		}
 		fmt.Fprintln(stdout, describe(p))
 
 	case "check":
-		_, p, err := locator.Open("")
+		_, p, err := inv.Config(locator)
 		if err != nil {
 			return fail(stderr, err)
 		}
 		fmt.Fprintf(stdout, "ok: %s\n", describe(p))
 
 	case "init":
-		p := locator.UserPath()
+		p := inv.ConfigPath
+		if p == "" {
+			p = locator.UserPath()
+		}
 		if p == "" {
 			return fail(stderr, fmt.Errorf("cannot tell where to write: neither XDG_CONFIG_HOME nor HOME is set to an absolute path"))
 		}
@@ -79,7 +89,7 @@ func runConfig(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "wrote %s\n", p)
 
 	default:
-		fmt.Fprintf(stderr, "checkip: unknown config command %q\n%s\n", args[0], configUsage)
+		fmt.Fprintf(stderr, "checkip: unknown config command %q\n%s\n", inv.Args[0], configUsage)
 		return 2
 	}
 	return 0

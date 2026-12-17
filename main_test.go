@@ -48,3 +48,24 @@ func TestNotImplementedYet(t *testing.T) {
 		t.Errorf("stderr should start with %q, got %q", "checkip: ", errs)
 	}
 }
+
+// TestHelp checks that -h and --help print the usage on stdout and exit 0.
+func TestHelp(t *testing.T) {
+	for _, flag := range []string{"-h", "--help"} {
+		code, out, errs := runCapture(flag)
+		if code != 0 || !strings.HasPrefix(out, "usage: checkip") || errs != "" {
+			t.Errorf("%s: code=%d stderr=%q stdout starts %q", flag, code, errs, out[:min(len(out), 20)])
+		}
+	}
+}
+
+// TestBadFlags checks that a bad command line exits 2 with a one-line reason
+// and a pointer to --help, and prints nothing on stdout.
+func TestBadFlags(t *testing.T) {
+	for _, args := range [][]string{{"--nope"}, {"-4", "-6"}, {"--timeout", "x"}} {
+		code, out, errs := runCapture(args...)
+		if code != 2 || out != "" || !strings.HasPrefix(errs, "checkip: ") || !strings.HasSuffix(errs, "try 'checkip --help'\n") {
+			t.Errorf("%v: code=%d stdout=%q stderr=%q", args, code, out, errs)
+		}
+	}
+}

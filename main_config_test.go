@@ -148,3 +148,27 @@ func TestConfigUsage(t *testing.T) {
 		}
 	}
 }
+
+// TestConfigDashC checks that -c reaches the config subcommands: path and
+// check use it, init writes to it, and flags are applied before checking.
+func TestConfigDashC(t *testing.T) {
+	useEnv(t, nil)
+	p := filepath.Join(t.TempDir(), "sub", "mine.toml")
+
+	if code, out, errs := runCapture("config", "init", "-c", p); code != 0 || out != "wrote "+p+"\n" {
+		t.Fatalf("init -c: %d %q %q", code, out, errs)
+	}
+	if code, out, _ := runCapture("config", "path", "-c", p); code != 0 || out != p+"\n" {
+		t.Errorf("path -c: %d %q", code, out)
+	}
+	if code, out, _ := runCapture("config", "check", "-c", p); code != 0 || out != "ok: "+p+"\n" {
+		t.Errorf("check -c: %d %q", code, out)
+	}
+	code, _, errs := runCapture("config", "check", "-c", p, "--timeout", "0s")
+	if code != 2 || !strings.Contains(errs, "timeout must be greater than 0") {
+		t.Errorf("check with a bad flag: %d %q", code, errs)
+	}
+	if code, _, _ := runCapture("config", "path", "-c", p+".missing"); code != 2 {
+		t.Errorf("missing -c file: code %d, want 2", code)
+	}
+}
