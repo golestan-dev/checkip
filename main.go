@@ -14,6 +14,7 @@ import (
 	"github.com/golestan-dev/checkip/internal/cli"
 	"github.com/golestan-dev/checkip/internal/config"
 	"github.com/golestan-dev/checkip/pkg/localip"
+	"github.com/golestan-dev/checkip/pkg/publicip"
 	"github.com/golestan-dev/checkip/pkg/target"
 )
 
@@ -25,13 +26,14 @@ var version = "dev"
 var locator = config.DefaultLocator()
 
 // Process-wide inputs that tests replace: standard input, the DNS resolver
-// used for hostnames, the clock used for the stale-database warning, and the
-// dialer that finds this machine's own address.
+// used for hostnames, the clock used for the stale-database warning, the
+// dialer that finds this machine's local address, and the public IP lookup.
 var (
 	stdin    io.Reader        = os.Stdin
 	resolver target.Resolver  = net.DefaultResolver
 	now      func() time.Time = time.Now
 	dial     localip.Dialer   = net.Dial
+	public   app.PublicFunc   = publicip.Find
 )
 
 // main runs the program and exits with its status code.
@@ -61,15 +63,17 @@ func run(args []string, stdout, stderr io.Writer) int {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer stop()
 		return app.Lookup(ctx, inv, app.Env{
-			Stdin:    stdin,
-			Stdout:   stdout,
-			Stderr:   stderr,
-			Locator:  locator,
-			Resolver: resolver,
-			Dial:     dial,
-			IsTTY:    isTerminal(stdout),
-			NoColor:  os.Getenv("NO_COLOR") != "",
-			Now:      now,
+			Stdin:     stdin,
+			Stdout:    stdout,
+			Stderr:    stderr,
+			Locator:   locator,
+			Resolver:  resolver,
+			Dial:      dial,
+			Public:    public,
+			UserAgent: "checkip/" + version,
+			IsTTY:     isTerminal(stdout),
+			NoColor:   os.Getenv("NO_COLOR") != "",
+			Now:       now,
 		})
 	}
 

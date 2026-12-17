@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/golestan-dev/checkip/internal/cli"
@@ -17,6 +19,7 @@ import (
 	"github.com/golestan-dev/checkip/internal/render"
 	"github.com/golestan-dev/checkip/pkg/ipscope"
 	"github.com/golestan-dev/checkip/pkg/localip"
+	"github.com/golestan-dev/checkip/pkg/publicip"
 	"github.com/golestan-dev/checkip/pkg/target"
 )
 
@@ -34,10 +37,15 @@ type Env struct {
 	Locator        config.Locator
 	Resolver       target.Resolver // resolves hostnames; net.DefaultResolver in production
 	Dial           localip.Dialer  // finds the local address; net.Dial in production
+	Public         PublicFunc      // finds the public address; publicip.Find in production
+	UserAgent      string          // sent with public IP requests
 	IsTTY          bool            // stdout is a terminal (for color = "auto")
 	NoColor        bool            // the NO_COLOR environment variable is set
 	Now            func() time.Time
 }
+
+// PublicFunc looks up the public address; publicip.Find has this shape.
+type PublicFunc func(context.Context, publicip.Options) (netip.Addr, error)
 
 // Lookup runs `checkip [flags] [ADDRESS...]`: it expands the arguments into
 // addresses, looks each one up, and prints the result. With no arguments the
@@ -67,7 +75,7 @@ func Lookup(ctx context.Context, inv *cli.Invocation, env Env) int {
 	var targets []target.Target
 	var argErrs []error
 	if len(inv.Args) == 0 {
-		targets, argErrs = ownTargets(env, inv.Family)
+		targets, argErrs = ownTargets(ctx, env, cfg, inv.Family)
 	} else {
 		exp := target.Expander{Resolver: env.Resolver, Family: inv.Family, Timeout: cfg.Timeout.Std()}
 		targets, argErrs = exp.Expand(ctx, inv.Args, env.Stdin)
@@ -98,41 +106,102 @@ func Lookup(ctx context.Context, inv *cli.Invocation, env Env) int {
 	return code
 }
 
-// ownTargets returns this machine's local addresses, IPv4 first, restricted to
-// family. A family with no route (typically IPv6) is skipped silently as long
-// as another one answered; if none did, the errors are returned.
-func ownTargets(env Env, family target.Family) ([]target.Target, []error) {
+// ownTargets returns this machine's own addresses: the local ones, IPv4 first,
+// then the public ones if public_ip_lookup is on. Both are restricted to
+// family.
+//
+// A family with no local route (typically IPv6) is skipped silently as long as
+// another one answered, and the public lookup is only attempted for families
+// that have a local address, so a missing IPv6 setup is not an error. If no
+// family has a local address, that is the error. A public lookup that fails
+// for a family that does have a route is an error, but the addresses found so
+// far are still returned.
+func ownTargets(ctx context.Context, env Env, cfg *config.Config, family target.Family) ([]target.Target, []error) {
 	dial := env.Dial
 	if dial == nil {
 		dial = net.Dial
 	}
-	var out []target.Target
-	var errs []error
-	for _, n := range []struct {
-		network string
-		want    bool
+
+	// The two families, in display order.
+	families := []struct {
+		name         string // "v4" or "v6"
+		local, tcp   string // network names for the local probe and for HTTP
+		want         bool
+		localAddr    netip.Addr
+		public       netip.Addr
+		localErr, pe error
 	}{
-		{"udp4", family != target.V6},
-		{"udp6", family != target.V4},
-	} {
-		if !n.want {
+		{name: "v4", local: "udp4", tcp: "tcp4", want: family != target.V6},
+		{name: "v6", local: "udp6", tcp: "tcp6", want: family != target.V4},
+	}
+
+	var localFound bool
+	var errs []error
+	for i := range families {
+		f := &families[i]
+		if !f.want {
 			continue
 		}
-		addr, err := localip.Find(dial, n.network)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("local v%s address: %w", n.network[3:], err))
-			continue
+		f.localAddr, f.localErr = localip.Find(dial, f.local)
+		if f.localErr != nil {
+			errs = append(errs, fmt.Errorf("local %s address: %w", f.name, f.localErr))
+		} else {
+			localFound = true
 		}
-		out = append(out, target.Target{IP: addr, Source: sourceLocal})
 	}
-	if len(out) > 0 {
-		return out, nil
+	if !localFound {
+		return nil, errs // nothing to show, and the reasons why
 	}
-	return nil, errs
+	errs = nil // a family without a route is fine when the other has one
+
+	// Public lookups run side by side: each can take a whole timeout.
+	if cfg.PublicIPLookup {
+		find := env.Public
+		if find == nil {
+			find = publicip.Find
+		}
+		var wg sync.WaitGroup
+		for i := range families {
+			f := &families[i]
+			if !f.localAddr.IsValid() {
+				continue
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				f.public, f.pe = find(ctx, publicip.Options{
+					Endpoints: cfg.IPEndpoints,
+					Network:   f.tcp,
+					Timeout:   cfg.Timeout.Std(),
+					UserAgent: env.UserAgent,
+				})
+			}()
+		}
+		wg.Wait()
+	}
+
+	var out []target.Target
+	for _, f := range families {
+		if f.localAddr.IsValid() {
+			out = append(out, target.Target{IP: f.localAddr, Source: sourceLocal})
+		}
+	}
+	for _, f := range families {
+		switch {
+		case f.public.IsValid():
+			out = append(out, target.Target{IP: f.public, Source: sourcePublic})
+		case f.pe != nil:
+			errs = append(errs, fmt.Errorf("public %s address: %w", f.name, f.pe))
+		}
+	}
+	return out, errs
 }
 
 // sourceLocal is the origin tag shown next to this machine's own addresses.
 const sourceLocal = "local"
+
+// sourcePublic is the origin tag for this machine's public address.
+const sourcePublic = "public"
 
 // lookupOne builds the record for one target. An address that is not globally
 // routable is not looked up (the databases cannot know it): it carries its

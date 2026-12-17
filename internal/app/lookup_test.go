@@ -12,11 +12,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/golestan-dev/checkip/internal/cli"
 	"github.com/golestan-dev/checkip/internal/config"
+	"github.com/golestan-dev/checkip/pkg/publicip"
 )
 
 // fixtures is the directory with the .mmdb test databases. Their build time
@@ -56,7 +58,6 @@ func dbFlags() []string {
 	return []string{
 		"--db", "asn=file://" + filepath.Join(fixtures, "asn.mmdb"),
 		"--db", "country=file://" + filepath.Join(fixtures, "country.mmdb"),
-		"--no-public-ip-lookup",
 	}
 }
 
@@ -66,8 +67,16 @@ type out struct {
 	stdout, stderr string
 }
 
-// run parses args (after the fixture flags) and runs Lookup.
+// run parses args (after the fixture flags and --no-public-ip-lookup) and
+// runs Lookup. Use runPublic for tests that want the public lookup on.
 func run(t *testing.T, stdin string, tweak func(*Env), args ...string) out {
+	t.Helper()
+	return runPublic(t, stdin, tweak, append([]string{"--no-public-ip-lookup"}, args...)...)
+}
+
+// runPublic is run without --no-public-ip-lookup. Env.Public fails the test
+// unless the tweak provides one, so a stray network call cannot go unnoticed.
+func runPublic(t *testing.T, stdin string, tweak func(*Env), args ...string) out {
 	t.Helper()
 	inv, err := cli.Parse(append(dbFlags(), args...))
 	if err != nil {
@@ -81,6 +90,10 @@ func run(t *testing.T, stdin string, tweak func(*Env), args ...string) out {
 		Locator:  config.Locator{Getenv: func(string) string { return "" }, System: "/nonexistent/checkip.toml"},
 		Resolver: fakeResolver{"example.org": {"8.8.8.8", "2606:4700::1111"}, "cf.example": {"1.1.1.1"}},
 		Now:      func() time.Time { return freshNow },
+		Public: func(context.Context, publicip.Options) (netip.Addr, error) {
+			t.Error("unexpected public IP lookup")
+			return netip.Addr{}, errors.New("unexpected")
+		},
 	}
 	if tweak != nil {
 		tweak(&env)
@@ -486,4 +499,135 @@ func TestTimeoutReachesResolver(t *testing.T) {
 func TestMissingMarker(t *testing.T) {
 	got := run(t, "", nil, "--missing", "n/a", "--short", "{asn} {scope}", "100.200.1.1")
 	check(t, got, ExitNoRecord, "n/a n/a\n", "")
+}
+
+// publicStub answers public lookups from a map keyed by network ("tcp4",
+// "tcp6"); a missing key fails. It records every call.
+type publicStub struct {
+	answers map[string]string
+	mu      sync.Mutex // lookups for the two families run concurrently
+	calls   []publicip.Options
+}
+
+func (p *publicStub) find(_ context.Context, o publicip.Options) (netip.Addr, error) {
+	p.mu.Lock()
+	p.calls = append(p.calls, o)
+	p.mu.Unlock()
+	a, ok := p.answers[o.Network]
+	if !ok {
+		return netip.Addr{}, errors.New("all endpoints failed")
+	}
+	return netip.MustParseAddr(a), nil
+}
+
+// withPublic installs a stub and the local dialer for a runPublic call.
+// stub.calls may be read once the run has returned.
+func withPublic(local map[string]string, stub *publicStub) func(*Env) {
+	return func(e *Env) {
+		e.Dial = fakeDial(local)
+		e.Public = stub.find
+		e.UserAgent = "checkip/test"
+	}
+}
+
+// TestOwnAndPublic checks the full bare-checkip output: local block, then
+// public block, each tagged, public addresses looked up in the databases.
+func TestOwnAndPublic(t *testing.T) {
+	stub := &publicStub{answers: map[string]string{"tcp4": "1.1.1.1", "tcp6": "2606:4700::1111"}}
+	got := runPublic(t, "", withPublic(map[string]string{"udp4": "192.168.1.23", "udp6": "fd00::5"}, stub),
+		"--short", "{ip} {source} {scope} {asn}")
+	check(t, got, ExitOK,
+		"192.168.1.23 local private -\n"+
+			"fd00::5 local private (ULA) -\n"+
+			"1.1.1.1 public - 13335\n"+
+			"2606:4700::1111 public - 13335\n", "")
+}
+
+// TestPublicOptions checks what the lookup is given.
+func TestPublicOptions(t *testing.T) {
+	stub := &publicStub{answers: map[string]string{"tcp4": "1.1.1.1"}}
+	runPublic(t, "", withPublic(map[string]string{"udp4": "10.0.0.2"}, stub),
+		"--ip-endpoint", "https://a.example/ip", "--ip-endpoint", "http://b.example/ip", "--timeout", "7s")
+	if len(stub.calls) != 1 {
+		t.Fatalf("calls = %d, want 1 (no IPv6 route, so no IPv6 lookup)", len(stub.calls))
+	}
+	c := stub.calls[0]
+	if c.Network != "tcp4" || c.Timeout != 7*time.Second || c.UserAgent != "checkip/test" ||
+		len(c.Endpoints) != 2 || c.Endpoints[0] != "https://a.example/ip" || c.Endpoints[1] != "http://b.example/ip" {
+		t.Errorf("options = %+v", c)
+	}
+}
+
+// TestPublicDisabled checks that --no-public-ip-lookup and the config key
+// both stop the request from being made.
+func TestPublicDisabled(t *testing.T) {
+	stub := &publicStub{answers: map[string]string{"tcp4": "1.1.1.1"}}
+	local := map[string]string{"udp4": "10.0.0.2"}
+	for _, args := range [][]string{{"--no-public-ip-lookup"}, {"--public-ip-lookup=false"}} {
+		got := runPublic(t, "", withPublic(local, stub), append(args, "--short", "{ip}")...)
+		check(t, got, ExitOK, "10.0.0.2\n", "")
+	}
+	if len(stub.calls) != 0 {
+		t.Errorf("lookup was made %d times although disabled", len(stub.calls))
+	}
+
+	path := filepath.Join(t.TempDir(), "c.toml")
+	if err := os.WriteFile(path, []byte("public_ip_lookup = false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := runPublic(t, "", withPublic(local, stub), "-c", path, "--short", "{ip}")
+	check(t, got, ExitOK, "10.0.0.2\n", "")
+	if len(stub.calls) != 0 {
+		t.Error("lookup was made although the config disables it")
+	}
+
+	// Arguments never trigger a public lookup.
+	runPublic(t, "", withPublic(local, stub), "8.8.8.8")
+	if len(stub.calls) != 0 {
+		t.Error("an explicit address caused a public lookup")
+	}
+}
+
+// TestPublicFamilyFilter checks -4 and -6.
+func TestPublicFamilyFilter(t *testing.T) {
+	local := map[string]string{"udp4": "192.168.1.2", "udp6": "fd00::2"}
+	for flag, want := range map[string]string{"-4": "192.168.1.2\n1.1.1.1\n", "-6": "fd00::2\n2606:4700::1111\n"} {
+		stub := &publicStub{answers: map[string]string{"tcp4": "1.1.1.1", "tcp6": "2606:4700::1111"}}
+		got := runPublic(t, "", withPublic(local, stub), flag, "--short", "{ip}")
+		check(t, got, ExitOK, want, "")
+		if len(stub.calls) != 1 {
+			t.Errorf("%s: %d lookups, want 1", flag, len(stub.calls))
+		}
+	}
+}
+
+// TestPublicFailure checks that a failed lookup keeps the local block, is
+// reported, and makes the exit code 2.
+func TestPublicFailure(t *testing.T) {
+	stub := &publicStub{answers: map[string]string{}} // every lookup fails
+	got := runPublic(t, "", withPublic(map[string]string{"udp4": "192.168.1.2"}, stub), "--short", "{ip} {source}")
+	check(t, got, ExitError, "192.168.1.2 local\n", "checkip: public v4 address: all endpoints failed\n")
+
+	// One family works, the other (which has a route) fails.
+	stub = &publicStub{answers: map[string]string{"tcp4": "1.1.1.1"}}
+	got = runPublic(t, "", withPublic(map[string]string{"udp4": "192.168.1.2", "udp6": "fd00::2"}, stub), "--short", "{ip} {source}")
+	check(t, got, ExitError, "192.168.1.2 local\nfd00::2 local\n1.1.1.1 public\n", "checkip: public v6 address: all endpoints failed\n")
+}
+
+// TestPublicNotFoundInDatabases checks that a public address with no record
+// gives exit code 1 like any other.
+func TestPublicNotFoundInDatabases(t *testing.T) {
+	stub := &publicStub{answers: map[string]string{"tcp4": "100.200.1.1"}}
+	got := runPublic(t, "", withPublic(map[string]string{"udp4": "10.0.0.2"}, stub), "--short", "{ip} {asn}")
+	check(t, got, ExitNoRecord, "10.0.0.2 -\n100.200.1.1 -\n", "")
+}
+
+// TestNoRouteSkipsPublic checks that without any local address the public
+// lookup is not even attempted.
+func TestNoRouteSkipsPublic(t *testing.T) {
+	stub := &publicStub{answers: map[string]string{"tcp4": "1.1.1.1"}}
+	got := runPublic(t, "", withPublic(nil, stub))
+	if got.code != ExitError || len(stub.calls) != 0 {
+		t.Errorf("code=%d calls=%d", got.code, len(stub.calls))
+	}
 }
