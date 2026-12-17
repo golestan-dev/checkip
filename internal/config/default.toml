@@ -1,0 +1,54 @@
+# checkip configuration.
+#
+# This file holds the built-in defaults, and is what `checkip config init`
+# writes. A config file only needs the keys you want to change; anything left
+# out keeps the value shown here. Every setting also has a command-line flag,
+# and flags win over this file.
+
+# How long to wait on each network request (public IP lookup, database updates).
+timeout = "3s"
+
+# Warn on stderr when a database is older than this. "0" turns the warning off.
+stale_after = "45d"
+
+# Look up this machine's public IP when checkip runs without an address.
+# Set to false to never make that request; ip_endpoints is then ignored.
+public_ip_lookup = true
+
+# Where to ask for the public IP. Tried top to bottom, and the first valid
+# answer wins. Each endpoint must reply with the bare IP address as plain text.
+# The URL scheme selects the protocol; http:// and https:// are supported.
+ip_endpoints = [
+  "https://api.ipify.org",
+  "https://icanhazip.com",
+]
+
+[output]
+color   = "auto"    # auto | always | never (auto: only on a terminal, honours NO_COLOR)
+format  = "pretty"  # pretty | json | short
+short   = "{ip} {asn} {organization} {country}"  # template for format = "short"
+missing = "-"       # shown in place of a value that is not available
+
+# Databases. Every global address is looked up in each one, and their fields
+# are merged into a single result. Defining any [[database]] here replaces this
+# whole list, not just one entry.
+#
+#   name    identifies the database; remote files are stored as <name>.mmdb
+#           in the data directory, and `checkip update <name>` refreshes one.
+#   url     http(s):// is downloaded by `checkip update`. file:///path is used
+#           in place and never copied.
+#   fields  maps an output name to a dotted path inside the database record.
+#           Leave it out to show the whole record under its own paths.
+
+[[database]]
+name = "asn"
+url  = "https://github.com/sapics/ip-location-db/releases/download/latest/origin-asn.mmdb"
+[database.fields]
+asn          = "autonomous_system_number"
+organization = "autonomous_system_organization"
+
+[[database]]
+name = "country"
+url  = "https://github.com/sapics/ip-location-db/releases/download/latest/dbip-country.mmdb"
+[database.fields]
+country = "country.iso_code"
