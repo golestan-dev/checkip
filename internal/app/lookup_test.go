@@ -1,0 +1,412 @@
+// lookup_test.go runs the whole lookup path against the geodb fixtures with a
+// fake resolver, checking exact output, stderr and exit codes.
+
+package app
+
+import (
+	"bytes"
+	"context"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golestan-dev/checkip/internal/cli"
+	"github.com/golestan-dev/checkip/internal/config"
+)
+
+// fixtures is the directory with the .mmdb test databases. Their build time
+// is 2025-01-01.
+var fixtures = func() string {
+	p, err := filepath.Abs(filepath.Join("..", "geodb", "testdata"))
+	if err != nil {
+		panic(err)
+	}
+	return p
+}()
+
+// freshNow is a moment shortly after the fixtures were built.
+var freshNow = time.Date(2025, 1, 10, 0, 0, 0, 0, time.UTC)
+
+// fakeResolver answers hostname lookups from a map.
+type fakeResolver map[string][]string
+
+func (f fakeResolver) LookupNetIP(_ context.Context, network, host string) ([]netip.Addr, error) {
+	addrs, ok := f[host]
+	if !ok {
+		return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+	}
+	var out []netip.Addr
+	for _, s := range addrs {
+		a := netip.MustParseAddr(s)
+		if network == "ip4" && !a.Is4() || network == "ip6" && !a.Is6() {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out, nil
+}
+
+// dbFlags points the ASN and country databases at the fixtures.
+func dbFlags() []string {
+	return []string{
+		"--db", "asn=file://" + filepath.Join(fixtures, "asn.mmdb"),
+		"--db", "country=file://" + filepath.Join(fixtures, "country.mmdb"),
+		"--no-public-ip-lookup",
+	}
+}
+
+// out is what a run produced.
+type out struct {
+	code           int
+	stdout, stderr string
+}
+
+// run parses args (after the fixture flags) and runs Lookup.
+func run(t *testing.T, stdin string, tweak func(*Env), args ...string) out {
+	t.Helper()
+	inv, err := cli.Parse(append(dbFlags(), args...))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	var so, se bytes.Buffer
+	env := Env{
+		Stdin:    strings.NewReader(stdin),
+		Stdout:   &so,
+		Stderr:   &se,
+		Locator:  config.Locator{Getenv: func(string) string { return "" }, System: "/nonexistent/checkip.toml"},
+		Resolver: fakeResolver{"example.org": {"8.8.8.8", "2606:4700::1111"}, "cf.example": {"1.1.1.1"}},
+		Now:      func() time.Time { return freshNow },
+	}
+	if tweak != nil {
+		tweak(&env)
+	}
+	code := Lookup(context.Background(), inv, env)
+	return out{code, so.String(), se.String()}
+}
+
+// check compares one run with the expected code, stdout and stderr.
+func check(t *testing.T, got out, code int, stdout, stderr string) {
+	t.Helper()
+	if got.code != code || got.stdout != stdout || got.stderr != stderr {
+		t.Errorf("got code %d\nstdout:\n%s\nstderr:\n%s\nwant code %d\nstdout:\n%s\nstderr:\n%s",
+			got.code, got.stdout, got.stderr, code, stdout, stderr)
+	}
+}
+
+// TestFoundGlobal is the plain success case.
+func TestFoundGlobal(t *testing.T) {
+	check(t, run(t, "", nil, "1.1.1.1"), ExitOK,
+		"ip            1.1.1.1\n"+
+			"asn           13335\n"+
+			"organization  Cloudflare, Inc.\n"+
+			"country       AU\n", "")
+}
+
+// TestNonGlobalIsNotLookedUp checks that private addresses show their scope,
+// carry no database fields, and do not cause a failing exit code.
+func TestNonGlobalIsNotLookedUp(t *testing.T) {
+	check(t, run(t, "", nil, "192.168.1.1", "::1", "100.64.0.1"), ExitOK,
+		"ip     192.168.1.1\n"+
+			"scope  private\n\n"+
+			"ip     ::1\n"+
+			"scope  loopback\n\n"+
+			"ip     100.64.0.1\n"+
+			"scope  shared (CGNAT)\n", "")
+}
+
+// TestGlobalNotFound checks exit code 1 and the missing marker.
+func TestGlobalNotFound(t *testing.T) {
+	check(t, run(t, "", nil, "100.200.1.1"), ExitNoRecord,
+		"ip            100.200.1.1\n"+
+			"asn           -\n"+
+			"organization  -\n"+
+			"country       -\n", "")
+}
+
+// TestPartialRecordIsFound checks that a record in only one database is still
+// a hit (exit 0).
+func TestPartialRecordIsFound(t *testing.T) {
+	got := run(t, "", nil, "5.5.5.5")
+	if got.code != ExitOK || !strings.Contains(got.stdout, "country       -\n") {
+		t.Errorf("got %+v", got)
+	}
+}
+
+// TestMixed checks that one miss among hits gives exit code 1 and that the
+// other addresses are still printed.
+func TestMixed(t *testing.T) {
+	got := run(t, "", nil, "-j", "1.1.1.1", "100.200.1.1", "10.0.0.1")
+	want := `{"ip":"1.1.1.1","asn":13335,"organization":"Cloudflare, Inc.","country":"AU"}` + "\n" +
+		`{"ip":"100.200.1.1","asn":null,"organization":null,"country":null}` + "\n" +
+		`{"ip":"10.0.0.1","scope":"private"}` + "\n"
+	check(t, got, ExitNoRecord, want, "")
+}
+
+// TestShortFormat checks --short, including a non-global address where every
+// database placeholder shows the missing marker.
+func TestShortFormat(t *testing.T) {
+	check(t, run(t, "", nil, "--short", "{ip} {asn} {country} {scope}", "9.9.9.9", "10.0.0.1"), ExitOK,
+		"9.9.9.9 19281 CH -\n10.0.0.1 - - private\n", "")
+}
+
+// TestHostnames checks resolution, the origin tag, and family filtering.
+func TestHostnames(t *testing.T) {
+	got := run(t, "", nil, "--short", "{ip} [{source}]", "example.org")
+	check(t, got, ExitOK, "8.8.8.8 [example.org]\n2606:4700::1111 [example.org]\n", "")
+
+	got = run(t, "", nil, "-4", "--short", "{ip} [{source}]", "example.org", "1.1.1.1")
+	check(t, got, ExitOK, "8.8.8.8 [example.org]\n1.1.1.1 [-]\n", "")
+
+	pretty := run(t, "", nil, "-6", "cf.example")
+	if pretty.code != ExitError || pretty.stdout != "" || !strings.Contains(pretty.stderr, "cf.example") {
+		t.Errorf("a host with no address in the family: %+v", pretty)
+	}
+}
+
+// TestArgumentErrorsKeepGoing checks that a bad argument is reported, the good
+// ones are still printed, and the exit code is 2 even if another address was
+// also not found.
+func TestArgumentErrorsKeepGoing(t *testing.T) {
+	got := run(t, "", nil, "--short", "{ip}", "nosuch.invalid", "8.8.8.8", "300.1.1.1", "100.200.1.1")
+	if got.code != ExitError {
+		t.Errorf("code = %d, want %d", got.code, ExitError)
+	}
+	if got.stdout != "8.8.8.8\n100.200.1.1\n" {
+		t.Errorf("stdout = %q", got.stdout)
+	}
+	if !strings.Contains(got.stderr, "checkip: nosuch.invalid: ") || !strings.Contains(got.stderr, "checkip: 300.1.1.1: ") {
+		t.Errorf("stderr = %q", got.stderr)
+	}
+}
+
+// TestStdin checks that "-" reads addresses from standard input.
+func TestStdin(t *testing.T) {
+	got := run(t, "# comment\n1.1.1.1 8.8.8.8\n\n9.9.9.9 # trailing\n", nil, "--short", "{ip} {country}", "-")
+	check(t, got, ExitOK, "1.1.1.1 AU\n8.8.8.8 US\n9.9.9.9 CH\n", "")
+}
+
+// TestNoArguments checks the temporary behaviour for a bare `checkip`.
+func TestNoArguments(t *testing.T) {
+	got := run(t, "", nil)
+	if got.code != ExitError || got.stdout != "" || !strings.HasPrefix(got.stderr, "checkip: no address given") {
+		t.Errorf("got %+v", got)
+	}
+}
+
+// TestHostileValuesAreCleaned checks that the escape sequence and bidi
+// override in a database value never reach the output, in any format.
+func TestHostileValuesAreCleaned(t *testing.T) {
+	for _, args := range [][]string{{"5.5.5.5"}, {"--short", "{organization}", "5.5.5.5"}} {
+		got := run(t, "", nil, args...)
+		if strings.ContainsAny(got.stdout, "\x1b\u202e") {
+			t.Errorf("%v: control characters leaked: %q", args, got.stdout)
+		}
+		if !strings.Contains(got.stdout, "Evil?[31m Corp ?gnp.exe") {
+			t.Errorf("%v: sanitised text missing: %q", args, got.stdout)
+		}
+	}
+	// JSON escapes control characters on its own.
+	got := run(t, "", nil, "-j", "5.5.5.5")
+	if strings.ContainsAny(got.stdout, "\x1b\u202e") {
+		t.Errorf("JSON leaked raw control characters: %q", got.stdout)
+	}
+}
+
+// TestColor checks the color setting reaches the renderer: auto follows the
+// terminal and NO_COLOR, always and never do not.
+func TestColor(t *testing.T) {
+	cases := []struct {
+		name  string
+		args  []string
+		tty   bool
+		nocol bool
+		want  bool
+	}{
+		{"auto, pipe", nil, false, false, false},
+		{"auto, tty", nil, true, false, true},
+		{"auto, tty, NO_COLOR", nil, true, true, false},
+		{"always, pipe", []string{"--color", "always"}, false, false, true},
+		{"never, tty", []string{"--color", "never"}, true, false, false},
+	}
+	for _, tc := range cases {
+		args := append(tc.args, "1.1.1.1")
+		got := run(t, "", func(e *Env) { e.IsTTY, e.NoColor = tc.tty, tc.nocol }, args...)
+		if has := strings.Contains(got.stdout, "\x1b["); has != tc.want {
+			t.Errorf("%s: color = %v, want %v (output %q)", tc.name, has, tc.want, got.stdout)
+		}
+	}
+}
+
+// TestStaleWarning checks the warning text, that it does not change the exit
+// code or stdout, and that the update hint appears only for downloaded files.
+func TestStaleWarning(t *testing.T) {
+	late := func(e *Env) { e.Now = func() time.Time { return time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC) } }
+
+	got := run(t, "", late, "1.1.1.1")
+	if got.code != ExitOK || !strings.Contains(got.stdout, "Cloudflare") {
+		t.Errorf("a stale database must still be used: %+v", got)
+	}
+	want := `checkip: warning: database "asn" is 59 days old (built 2025-01-01)` + "\n" +
+		`checkip: warning: database "country" is 59 days old (built 2025-01-01)` + "\n"
+	if got.stderr != want {
+		t.Errorf("stderr = %q, want %q", got.stderr, want)
+	}
+
+	if got := run(t, "", late, "--stale-after", "0", "1.1.1.1"); got.stderr != "" {
+		t.Errorf("--stale-after 0 should silence the warning: %q", got.stderr)
+	}
+	if got := run(t, "", late, "--stale-after", "90d", "1.1.1.1"); got.stderr != "" {
+		t.Errorf("59 days is within 90d: %q", got.stderr)
+	}
+
+	// A downloaded database (found in the data dir) gets the hint.
+	dir := t.TempDir()
+	data, err := os.ReadFile(filepath.Join(fixtures, "asn.mmdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "dl.mmdb"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got = run(t, "", late, "--data-dir", dir, "--db", "dl=https://example.org/dl.mmdb", "1.1.1.1")
+	if !strings.Contains(got.stderr, `database "dl" is 59 days old (built 2025-01-01); run 'checkip update'`) {
+		t.Errorf("stderr = %q, want the update hint for dl", got.stderr)
+	}
+	if strings.Contains(got.stderr, `"asn" is 59 days old (built 2025-01-01); run`) {
+		t.Errorf("file:// databases must not suggest update: %q", got.stderr)
+	}
+}
+
+// TestMissingDatabase checks that a missing downloaded database stops the run
+// before any output, with the hint and exit code 2.
+func TestMissingDatabase(t *testing.T) {
+	got := run(t, "", nil, "--data-dir", t.TempDir(), "--db", "extra=https://example.org/x.mmdb", "1.1.1.1")
+	if got.code != ExitError || got.stdout != "" || !strings.Contains(got.stderr, `database "extra" is not downloaded yet (run 'checkip update')`) {
+		t.Errorf("got %+v", got)
+	}
+
+	got = run(t, "", nil, "--db", "mine=file:///nonexistent/x.mmdb", "1.1.1.1")
+	if got.code != ExitError || got.stdout != "" || !strings.Contains(got.stderr, "/nonexistent/x.mmdb") {
+		t.Errorf("got %+v", got)
+	}
+}
+
+// TestBadConfig checks that a config problem is reported before anything runs.
+func TestBadConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.toml")
+	if err := os.WriteFile(path, []byte("bogus = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := run(t, "", nil, "-c", path, "1.1.1.1")
+	if got.code != ExitError || got.stdout != "" || !strings.Contains(got.stderr, "unknown key") {
+		t.Errorf("got %+v", got)
+	}
+	got = run(t, "", nil, "--color", "sometimes", "1.1.1.1")
+	if got.code != ExitError || got.stdout != "" || !strings.Contains(got.stderr, "output.color") {
+		t.Errorf("got %+v", got)
+	}
+}
+
+// TestConfigFileIsUsed checks that databases come from a config file when no
+// --db flag overrides them, via a file:// URL and a custom field name.
+func TestConfigFileIsUsed(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "c.toml")
+	cfg := `
+[output]
+short = "{ip} {as}"
+[[database]]
+name = "asn"
+url = "file://` + filepath.Join(fixtures, "asn.mmdb") + `"
+[database.fields]
+as = "autonomous_system_number"
+`
+	if err := os.WriteFile(path, []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	inv, err := cli.Parse([]string{"-c", path, "--format", "short", "8.8.8.8"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var so, se bytes.Buffer
+	code := Lookup(context.Background(), inv, Env{
+		Stdout: &so, Stderr: &se, Now: func() time.Time { return freshNow },
+		Locator: config.Locator{Getenv: func(string) string { return "" }},
+	})
+	if code != ExitOK || so.String() != "8.8.8.8 15169\n" || se.String() != "" {
+		t.Errorf("code=%d stdout=%q stderr=%q", code, so.String(), se.String())
+	}
+}
+
+// failWriter is a stdout that always fails, like a closed pipe.
+type failWriter struct{}
+
+func (failWriter) Write([]byte) (int, error) { return 0, os.ErrClosed }
+
+// TestStdoutFailure checks that a failed write is reported with exit code 2.
+func TestStdoutFailure(t *testing.T) {
+	got := run(t, "", func(e *Env) { e.Stdout = failWriter{} }, "1.1.1.1")
+	if got.code != ExitError || !strings.HasPrefix(got.stderr, "checkip: ") {
+		t.Errorf("got %+v", got)
+	}
+}
+
+// TestCorruptDatabase checks that a lookup failure is reported against the
+// address, the other addresses still get answers, and the exit code is 2.
+func TestCorruptDatabase(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join(fixtures, "asn.mmdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Overwrite the end of the data section (just before the metadata marker)
+	// with a self-referencing pointer byte; see geodb's TestCorruptData.
+	end := bytes.LastIndex(data, []byte("\xab\xcd\xefMaxMind.com"))
+	for i := end - 150; i < end; i++ {
+		data[i] = 0x20
+	}
+	path := filepath.Join(t.TempDir(), "bad.mmdb")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got := run(t, "", nil, "--db", "asn=file://"+path, "--short", "{ip}",
+		"1.1.1.1", "8.8.8.8", "9.9.9.9", "5.5.5.5", "10.0.0.1")
+	if got.code != ExitError || !strings.Contains(got.stderr, `database "asn"`) {
+		t.Errorf("got %+v", got)
+	}
+	if !strings.Contains(got.stdout, "10.0.0.1\n") {
+		t.Errorf("addresses that need no lookup should still print: %q", got.stdout)
+	}
+}
+
+// hangingResolver never answers; it returns only when its context ends.
+type hangingResolver struct{}
+
+func (hangingResolver) LookupNetIP(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// TestTimeoutReachesResolver checks that the configured timeout bounds a
+// hostname lookup, and that other addresses still print.
+func TestTimeoutReachesResolver(t *testing.T) {
+	start := time.Now()
+	got := run(t, "", func(e *Env) { e.Resolver = hangingResolver{} },
+		"--timeout", "50ms", "--short", "{ip}", "slow.example", "8.8.8.8")
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("took %v: the timeout was not applied", took)
+	}
+	if got.code != ExitError || got.stdout != "8.8.8.8\n" || !strings.Contains(got.stderr, "slow.example") {
+		t.Errorf("got %+v", got)
+	}
+}
+
+// TestMissingMarker checks that --missing replaces the default marker.
+func TestMissingMarker(t *testing.T) {
+	got := run(t, "", nil, "--missing", "n/a", "--short", "{asn} {scope}", "100.200.1.1")
+	check(t, got, ExitNoRecord, "n/a n/a\n", "")
+}

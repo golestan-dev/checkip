@@ -382,3 +382,31 @@ func TestNames(t *testing.T) {
 		}
 	}
 }
+
+// TestJSONEscapesBidi checks that bidirectional control characters in values
+// and in field names come out as \u escapes, which parse back to the same text.
+func TestJSONEscapesBidi(t *testing.T) {
+	name := "k\u202e"
+	rec := Record{IP: netip.MustParseAddr("1.1.1.1"), Fields: []Field{
+		{Name: "org", Value: "a\u202ab\u202ec\u2066d\u2069e"},
+		{Name: name, Value: 1},
+	}}
+	var b bytes.Buffer
+	if err := Write(&b, []Record{rec}, Options{Format: JSON}); err != nil {
+		t.Fatal(err)
+	}
+	got := b.String()
+	for _, r := range "\u202a\u202e\u2066\u2069" {
+		if strings.ContainsRune(got, r) {
+			t.Errorf("raw U+%04X in %q", r, got)
+		}
+	}
+	want := `{"ip":"1.1.1.1","org":"a\u202ab\u202ec\u2066d\u2069e","k\u202e":1}` + "\n"
+	if got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+	var back map[string]any
+	if err := json.Unmarshal(b.Bytes(), &back); err != nil || back["org"] != "a\u202ab\u202ec\u2066d\u2069e" || back[name] != float64(1) {
+		t.Errorf("round trip failed: %v, %v", back, err)
+	}
+}

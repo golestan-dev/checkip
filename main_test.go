@@ -5,8 +5,13 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"net"
+	"net/netip"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // runCapture calls run and returns its exit code with everything it wrote to
@@ -34,18 +39,23 @@ func TestVersion(t *testing.T) {
 	}
 }
 
-// TestNotImplementedYet pins the temporary behaviour for any other
-// invocation: a message on stderr and exit code 2. Delete it once lookups land.
-func TestNotImplementedYet(t *testing.T) {
-	code, out, errs := runCapture()
-	if code != 2 {
-		t.Errorf("exit code = %d, want 2", code)
+// TestNoAddressYet pins the temporary behaviour of a bare `checkip`: it
+// explains itself on stderr and exits 2. Delete it once local and public
+// address detection land.
+func TestNoAddressYet(t *testing.T) {
+	useEnv(t, nil)
+	code, out, errs := runCapture("--no-public-ip-lookup")
+	if code != 2 || out != "" || !strings.HasPrefix(errs, "checkip: ") {
+		t.Errorf("code=%d stdout=%q stderr=%q", code, out, errs)
 	}
-	if out != "" {
-		t.Errorf("unexpected stdout %q", out)
-	}
-	if !strings.HasPrefix(errs, "checkip: ") {
-		t.Errorf("stderr should start with %q, got %q", "checkip: ", errs)
+}
+
+// TestUpdateNotImplementedYet pins the placeholder for `checkip update`.
+// Delete it when update lands.
+func TestUpdateNotImplementedYet(t *testing.T) {
+	code, _, errs := runCapture("update")
+	if code != 2 || !strings.Contains(errs, "not implemented") {
+		t.Errorf("code=%d stderr=%q", code, errs)
 	}
 }
 
@@ -67,5 +77,40 @@ func TestBadFlags(t *testing.T) {
 		if code != 2 || out != "" || !strings.HasPrefix(errs, "checkip: ") || !strings.HasSuffix(errs, "try 'checkip --help'\n") {
 			t.Errorf("%v: code=%d stdout=%q stderr=%q", args, code, out, errs)
 		}
+	}
+}
+
+// fakeDNS answers every hostname lookup from a fixed table.
+type fakeDNS map[string][]netip.Addr
+
+func (f fakeDNS) LookupNetIP(_ context.Context, _, host string) ([]netip.Addr, error) {
+	if a, ok := f[host]; ok {
+		return a, nil
+	}
+	return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+}
+
+// TestLookupEndToEnd runs a real lookup through run(): flags, config, a
+// fixture database, stdin, a fake resolver, and the exit code.
+func TestLookupEndToEnd(t *testing.T) {
+	useEnv(t, nil)
+	oldStdin, oldResolver, oldNow := stdin, resolver, now
+	t.Cleanup(func() { stdin, resolver, now = oldStdin, oldResolver, oldNow })
+	stdin = strings.NewReader("9.9.9.9\n")
+	resolver = fakeDNS{"dns.example": {netip.MustParseAddr("1.1.1.1")}}
+	now = func() time.Time { return time.Date(2025, 1, 2, 0, 0, 0, 0, time.UTC) }
+
+	fx, err := filepath.Abs(filepath.Join("internal", "geodb", "testdata"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs := runCapture(
+		"--db", "asn=file://"+filepath.Join(fx, "asn.mmdb"),
+		"--db", "country=file://"+filepath.Join(fx, "country.mmdb"),
+		"--short", "{ip} {source} {asn} {country}",
+		"dns.example", "10.1.2.3", "-")
+	want := "1.1.1.1 dns.example 13335 AU\n10.1.2.3 - - -\n9.9.9.9 - 19281 CH\n"
+	if code != 0 || out != want || errs != "" {
+		t.Errorf("code=%d\nstdout=%q\nwant   %q\nstderr=%q", code, out, want, errs)
 	}
 }

@@ -2,12 +2,18 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"net"
 	"os"
+	"os/signal"
+	"time"
 
+	"github.com/golestan-dev/checkip/internal/app"
 	"github.com/golestan-dev/checkip/internal/cli"
 	"github.com/golestan-dev/checkip/internal/config"
+	"github.com/golestan-dev/checkip/pkg/target"
 )
 
 // version is set at build time: -ldflags "-X main.version=v1.2.3".
@@ -16,6 +22,14 @@ var version = "dev"
 // locator finds the config file. It is a variable so tests can aim it at a
 // temporary directory instead of the real environment.
 var locator = config.DefaultLocator()
+
+// Process-wide inputs that tests replace: standard input, the DNS resolver
+// used for hostnames, and the clock used for the stale-database warning.
+var (
+	stdin    io.Reader        = os.Stdin
+	resolver target.Resolver  = net.DefaultResolver
+	now      func() time.Time = time.Now
+)
 
 // main runs the program and exits with its status code.
 func main() {
@@ -39,6 +53,20 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	case inv.Command == cli.CmdConfig:
 		return runConfig(inv, stdout, stderr)
+	case inv.Command == cli.CmdLookup:
+		// Ctrl-C cancels pending DNS lookups instead of waiting for them.
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		return app.Lookup(ctx, inv, app.Env{
+			Stdin:    stdin,
+			Stdout:   stdout,
+			Stderr:   stderr,
+			Locator:  locator,
+			Resolver: resolver,
+			IsTTY:    isTerminal(stdout),
+			NoColor:  os.Getenv("NO_COLOR") != "",
+			Now:      now,
+		})
 	}
 
 	fmt.Fprintln(stderr, "checkip: not implemented yet (try --version)")
@@ -93,6 +121,17 @@ func runConfig(inv *cli.Invocation, stdout, stderr io.Writer) int {
 		return 2
 	}
 	return 0
+}
+
+// isTerminal reports whether w is a terminal. Anything that is not a plain
+// *os.File (a pipe, a test buffer) is not one.
+func isTerminal(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
 // describe names a config source for display; "" means the built-in defaults.

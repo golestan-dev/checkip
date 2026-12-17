@@ -272,7 +272,24 @@ func writeJSON(b *bytes.Buffer, recs []Record) error {
 	return nil
 }
 
-// marshal is json.Marshal without HTML escaping, so "A&B" stays readable.
+// bidiEscaper rewrites the bidirectional embedding, override and isolate
+// characters as JSON \u escapes. Go's encoder leaves them as raw text, which
+// would reorder what a terminal shows when the JSON is printed unfiltered.
+var bidiEscaper = func() *strings.Replacer {
+	var pairs []string
+	for r := rune(0x202A); r <= 0x202E; r++ {
+		pairs = append(pairs, string(r), fmt.Sprintf(`\u%04x`, r))
+	}
+	for r := rune(0x2066); r <= 0x2069; r++ {
+		pairs = append(pairs, string(r), fmt.Sprintf(`\u%04x`, r))
+	}
+	return strings.NewReplacer(pairs...)
+}()
+
+// marshal is json.Marshal without HTML escaping, so "A&B" stays readable, and
+// with the bidi characters escaped (see bidiEscaper). The text outside string
+// values never contains those characters, so replacing over the whole output
+// is safe.
 func marshal(v any) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -280,7 +297,7 @@ func marshal(v any) ([]byte, error) {
 	if err := enc.Encode(v); err != nil {
 		return nil, err
 	}
-	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+	return []byte(bidiEscaper.Replace(string(bytes.TrimRight(buf.Bytes(), "\n")))), nil
 }
 
 // format turns a database value into display text. The bool is false when
